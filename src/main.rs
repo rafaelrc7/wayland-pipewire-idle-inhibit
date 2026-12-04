@@ -31,7 +31,7 @@ mod inhibit_idle_state;
 use inhibit_idle_state::{InhibitIdleState, InhibitIdleStateEvent};
 
 mod pipewire_connection;
-use message_queue::MessageQueueReceiver;
+use message_queue::{MessageQueueReceiver, MessageQueueSender};
 use pipewire_connection::{PWEvent, PWMsg, PWThread};
 
 mod idle_inhibitor;
@@ -48,6 +48,9 @@ use settings::Settings;
 mod message_queue;
 
 use nix::{errno::Errno, sys::epoll::*};
+
+/// The D-Bus name that owns ScreenSaver inhibit cookies.
+const SCREENSAVER_BUS_NAME: &str = "org.freedesktop.ScreenSaver";
 
 #[repr(u64)]
 enum MessageQueueType {
@@ -70,6 +73,7 @@ impl From<u64> for MessageQueueType {
 enum Msg {
     PWEvent(PWEvent),
     InhibitIdleStateEvent(InhibitIdleStateEvent),
+    ScreenSaverOwnerChanged(bool),
 }
 
 impl Msg {
@@ -105,9 +109,51 @@ impl Msg {
                     }
                 }
             }
+
+            Msg::ScreenSaverOwnerChanged(has_owner) => {
+                idle_inhibitor.screensaver_owner_changed(*has_owner)?;
+            }
         }
         Ok(())
     }
+}
+
+/// Watch for the ScreenSaver service being replaced.
+///
+/// D-Bus inhibit cookies belong to the process that issued them. If the
+/// shell restarts, the new process knows nothing about our cookie, so the
+/// backend has to take a new one. The watcher only reports owner changes;
+/// the main loop decides whether a new cookie is needed.
+fn spawn_screensaver_owner_watch(
+    message_queue: MessageQueueSender<Msg>,
+) -> Result<(), std::io::Error> {
+    std::thread::Builder::new()
+        .name("screensaver-owner-watch".into())
+        .spawn(move || {
+            if let Err(error) = watch_screensaver_owner(message_queue) {
+                log::warn!("ScreenSaver owner watch stopped: {error}");
+            }
+        })?;
+    Ok(())
+}
+
+fn watch_screensaver_owner(message_queue: MessageQueueSender<Msg>) -> Result<(), Box<dyn Error>> {
+    let connection = zbus::blocking::Connection::session()?;
+    let proxy = zbus::blocking::fdo::DBusProxy::new(&connection)?;
+    let signals = proxy.receive_name_owner_changed_with_args(&[(0, SCREENSAVER_BUS_NAME)])?;
+
+    for signal in signals {
+        let has_owner = signal.args()?.new_owner().is_some();
+        if message_queue
+            .send(Msg::ScreenSaverOwnerChanged(has_owner))
+            .is_err()
+        {
+            // The main loop is gone, so the process is shutting down.
+            break;
+        }
+    }
+
+    Ok(())
 }
 
 impl From<PWEvent> for Msg {
@@ -178,6 +224,12 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     match settings.get_idle_inhibitor() {
         settings::IdleInhibitor::DBus => {
+            // A ScreenSaver restart silently invalidates our cookie. Watch
+            // the bus so the backend can take a new one. Subscribe before
+            // creating the inhibitor so a restart in between is not missed.
+            if let Err(error) = spawn_screensaver_owner_watch(mq.clone()) {
+                log::warn!("failed to start ScreenSaver owner watch: {error}");
+            }
             let idle_inhibitor = Box::new(DbusIdleInhibitor::new()?);
             non_wayland_main_loop(
                 idle_inhibitor,
