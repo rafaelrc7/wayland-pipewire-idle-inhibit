@@ -35,6 +35,7 @@ pub struct DbusIdleInhibitor<'a> {
     _dbus_connection: Connection,
     dbus_proxy: ScreenSaverProxyBlocking<'a>,
     cookie: Option<u32>,
+    should_inhibit: bool,
 }
 
 impl<'a> DbusIdleInhibitor<'a> {
@@ -46,6 +47,7 @@ impl<'a> DbusIdleInhibitor<'a> {
             _dbus_connection: dbus_connection,
             dbus_proxy,
             cookie: None,
+            should_inhibit: false,
         };
 
         dbus_idle_inhibitor.inhibit()?;
@@ -58,17 +60,17 @@ impl<'a> DbusIdleInhibitor<'a> {
 
 impl Drop for DbusIdleInhibitor<'_> {
     fn drop(&mut self) {
-        if let Some(cookie) = self.cookie {
+        if let Some(cookie) = self.cookie.take() {
             if let Err(error) = self.dbus_proxy.UnInhibit(cookie) {
                 error!(target: "DbusIdleInhibitor::drop", "{error}");
             }
-            self.cookie = None;
         }
     }
 }
 
 impl IdleInhibitor for DbusIdleInhibitor<'_> {
     fn inhibit(&mut self) -> Result<(), Box<dyn Error>> {
+        self.should_inhibit = true;
         if self.cookie.is_none() {
             self.cookie = Some(
                 self.dbus_proxy
@@ -81,12 +83,28 @@ impl IdleInhibitor for DbusIdleInhibitor<'_> {
     }
 
     fn uninhibit(&mut self) -> Result<(), Box<dyn Error>> {
-        if let Some(cookie) = self.cookie {
+        self.should_inhibit = false;
+        if let Some(cookie) = self.cookie.take() {
             self.dbus_proxy.UnInhibit(cookie)?;
-            self.cookie = None;
             info!(target: "DbusIdleInhibitor::uninhibit", "Idle Inhibitor was DISABLED");
         }
 
+        Ok(())
+    }
+
+    fn screensaver_owner_changed(&mut self, has_owner: bool) -> Result<(), Box<dyn Error>> {
+        // The cookie belongs to the ScreenSaver process that issued it. A
+        // new owner knows nothing about it, and asking it to UnInhibit would
+        // just fail, so forget the old cookie and take a fresh one when the
+        // service is back and we still want to inhibit idle.
+        self.cookie = None;
+        if has_owner && self.should_inhibit {
+            info!(
+                target: "DbusIdleInhibitor::screensaver_owner_changed",
+                "ScreenSaver service restarted; re-enabling idle inhibitor"
+            );
+            self.inhibit()?;
+        }
         Ok(())
     }
 }

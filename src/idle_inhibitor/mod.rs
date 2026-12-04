@@ -34,4 +34,14 @@ pub trait IdleInhibitor {
             self.uninhibit()
         }
     }
+
+    /// Tell the backend that the org.freedesktop.ScreenSaver name changed owner.
+    ///
+    /// D-Bus inhibit cookies belong to the service process that issued them,
+    /// so a backend holding a cookie has to take a new one when that process
+    /// is replaced. Backends that do not use the ScreenSaver service ignore
+    /// this notification.
+    fn screensaver_owner_changed(&mut self, _has_owner: bool) -> Result<(), Box<dyn Error>> {
+        Ok(())
+    }
 }
